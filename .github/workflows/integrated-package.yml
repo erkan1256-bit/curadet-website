@@ -1,0 +1,152 @@
+name: Integrated Installation Package
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python scripts/site_integrity.py
+      - run: python scripts/package_integrated.py /tmp/CURADET-INTEGRATED.zip
+      - name: Install exact archived staging candidate
+        id: staging
+        run: |
+          unzip -q /tmp/CURADET-INTEGRATED.zip -d /tmp/curadet-install
+          cd /tmp/curadet-install/CURADET/deploy/staging
+          export DB_PASSWORD="$(openssl rand -hex 24)"
+          docker compose config --quiet
+          docker compose build --pull
+          docker compose up -d --no-build
+          id="$(docker compose ps -aq db)"
+          test -n "$id"
+          image="$(docker inspect --format '{{.Image}}' "$id")"
+          docker tag "$image" curadet-scan:db
+          id="$(docker compose ps -aq migrate)"
+          test -n "$id"
+          image="$(docker inspect --format '{{.Image}}' "$id")"
+          docker tag "$image" curadet-scan:migrate
+          id="$(docker compose ps -aq api)"
+          test -n "$id"
+          image="$(docker inspect --format '{{.Image}}' "$id")"
+          docker tag "$image" curadet-scan:api
+          id="$(docker compose ps -aq web)"
+          test -n "$id"
+          image="$(docker inspect --format '{{.Image}}' "$id")"
+          docker tag "$image" curadet-scan:web
+          for i in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:8088/ready; then break; fi
+            sleep 2
+          done
+          curl --fail --silent http://127.0.0.1:8088/health | python -c 'import json,sys; assert json.load(sys.stdin)["ok"]'
+          curl --fail --silent http://127.0.0.1:8088/ready | python -c 'import json,sys; assert json.load(sys.stdin)["ready"]'
+          curl --fail --silent http://127.0.0.1:8088/v1/catalog | python -c 'import json,sys; assert json.load(sys.stdin)["items"] == []'
+          curl --fail --silent http://127.0.0.1:8088/muzik-pinari.html | grep -q 'music-player'
+          test "$(curl --silent -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8088/v1/catalog/test/playback)" = 503
+      - name: Tear down disposable CI installation
+        if: always()
+        run: |
+          cd /tmp/curadet-install/CURADET/deploy/staging
+          DB_PASSWORD=unused docker compose logs --tail=50 || true
+          DB_PASSWORD=unused docker compose down -v || true
+      - name: Verify optional identity container
+        id: identity
+        run: |
+          cd /tmp/curadet-install/CURADET/deploy/staging
+          export DB_PASSWORD="$(openssl rand -hex 24)"
+          export KC_ADMIN_USER=ci-admin KC_ADMIN_PASSWORD="$(openssl rand -hex 24)" KC_PUBLIC_URL=http://127.0.0.1:8089
+          export S3_ADMIN_USER=ci-storage S3_ADMIN_PASSWORD="$(openssl rand -hex 24)"
+          trap 'docker compose -f compose.yml -f compose.providers.yml logs --tail=50 identity || true; docker compose -f compose.yml -f compose.providers.yml down -v' EXIT
+          docker compose -f compose.yml -f compose.providers.yml config --quiet
+          docker compose -f compose.yml -f compose.providers.yml pull identity
+          docker compose -f compose.yml -f compose.providers.yml up -d identity
+          id="$(docker compose -f compose.yml -f compose.providers.yml ps -aq identity)"
+          test -n "$id"
+          image="$(docker inspect --format '{{.Image}}' "$id")"
+          docker tag "$image" curadet-scan:identity
+          for i in $(seq 1 90); do
+            if curl -fsS --max-time 5 http://127.0.0.1:8089/realms/master/.well-known/openid-configuration >/dev/null; then break; fi
+            sleep 2
+          done
+          set -o pipefail
+          curl -fsS --max-time 10 http://127.0.0.1:8089/realms/master/.well-known/openid-configuration | python -c 'import json,sys; assert json.load(sys.stdin)["issuer"] == "http://127.0.0.1:8089/realms/master"'
+      - name: Verify optional S3 object storage container
+        if: ${{ !cancelled() && steps.staging.outcome == 'success' }}
+        run: |
+          cd /tmp/curadet-install/CURADET/deploy/staging
+          export DB_PASSWORD="$(openssl rand -hex 24)"
+          export KC_ADMIN_USER=ci-admin KC_ADMIN_PASSWORD="$(openssl rand -hex 24)" KC_PUBLIC_URL=http://127.0.0.1:8089
+          export S3_ADMIN_USER=ci-storage S3_ADMIN_PASSWORD="$(openssl rand -hex 24)"
+          trap 'docker compose -f compose.yml -f compose.providers.yml logs --tail=50 objectstore || true; docker compose -f compose.yml -f compose.providers.yml down -v' EXIT
+          docker compose -f compose.yml -f compose.providers.yml config --quiet
+          docker compose -f compose.yml -f compose.providers.yml build --pull objectstore
+          docker compose -f compose.yml -f compose.providers.yml up -d --no-build objectstore
+          id="$(docker compose -f compose.yml -f compose.providers.yml ps -aq objectstore)"
+          test -n "$id"
+          image="$(docker inspect --format '{{.Image}}' "$id")"
+          docker tag "$image" curadet-scan:objectstore
+          for i in $(seq 1 90); do
+            if curl -fsS --max-time 5 http://127.0.0.1:9000/health >/dev/null; then break; fi
+            sleep 2
+          done
+          curl -fsS --max-time 10 http://127.0.0.1:9000/health
+          export AWS_ACCESS_KEY_ID="$S3_ADMIN_USER" AWS_SECRET_ACCESS_KEY="$S3_ADMIN_PASSWORD"
+          export AWS_DEFAULT_REGION=us-east-1 AWS_EC2_METADATA_DISABLED=true AWS_PAGER=""
+          export AWS_REQUEST_CHECKSUM_CALCULATION=WHEN_REQUIRED AWS_RESPONSE_CHECKSUM_VALIDATION=WHEN_REQUIRED
+          s3() { aws --endpoint-url http://127.0.0.1:9000 --cli-connect-timeout 5 --cli-read-timeout 15 s3api "$@"; }
+          s3 create-bucket --bucket curadet-ci-private
+          printf 'CURADET staging probe\n' > /tmp/curadet-s3-probe
+          s3 put-object --bucket curadet-ci-private --key probe.txt --body /tmp/curadet-s3-probe
+          s3 get-object --bucket curadet-ci-private --key probe.txt /tmp/curadet-s3-result
+          cmp /tmp/curadet-s3-probe /tmp/curadet-s3-result
+          test "$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' http://127.0.0.1:9000/curadet-ci-private/probe.txt)" = 403
+          s3 delete-object --bucket curadet-ci-private --key probe.txt
+          s3 delete-bucket --bucket curadet-ci-private
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CURADET-INTEGRATED
+          path: /tmp/CURADET-INTEGRATED.zip
+      - name: Scan exact staging container images
+        id: image_scan
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/curadet-security
+          cd /tmp/curadet-security
+          curl -fSL --retry 3 --max-time 180 -o /tmp/trivy.tar.gz https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
+          echo 'c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  /tmp/trivy.tar.gz' | sha256sum -c -
+          tar -xzf /tmp/trivy.tar.gz -C /tmp trivy
+          /tmp/trivy --version
+          /tmp/trivy image --download-db-only
+          status=0
+          for service in db migrate api web identity objectstore; do
+            image="curadet-scan:$service"
+            if ! docker image inspect --format '{{.Id}} {{json .RepoDigests}}' "$image" > "$service-image.txt"; then
+              echo "::error::Missing tested image: $service"
+              status=1
+              continue
+            fi
+            if ! /tmp/trivy image --image-src docker --scanners vuln --timeout 10m --format json --output "$service.json" "$image"; then
+              echo "::error::Scanner failed: $service"
+              status=1
+              continue
+            fi
+            if ! /tmp/trivy convert --format table --severity HIGH,CRITICAL --exit-code 1 "$service.json"; then
+              echo "::error::High or critical findings or report conversion failure: $service"
+              status=1
+            fi
+          done
+          /tmp/trivy --version > scanner-version.txt
+          exit "$status"
+      - name: Upload container security evidence
+        if: ${{ !cancelled() && steps.image_scan.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: CURADET-CONTAINER-SECURITY
+          path: /tmp/curadet-security/
+          if-no-files-found: error
