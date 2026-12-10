@@ -12,16 +12,19 @@ services:
     volumes:
       - identity_data:/opt/keycloak/data
   objectstore:
-    image: quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z
-    command: ["server","/data","--console-address",":9001"]
+    image: ghcr.io/rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
+    command: ["/data"]
     environment:
-      MINIO_ROOT_USER: ${S3_ADMIN_USER:?required}
-      MINIO_ROOT_PASSWORD: ${S3_ADMIN_PASSWORD:?required}
+      RUSTFS_ACCESS_KEY: ${S3_ADMIN_USER:?required}
+      RUSTFS_SECRET_KEY: ${S3_ADMIN_PASSWORD:?required}
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+      RUSTFS_CONSOLE_ENABLE: "true"
     volumes:
-      - object_data:/data
+      - rustfs_data:/data
     ports:
       - "127.0.0.1:9000:9000"
       - "127.0.0.1:9001:9001"
 volumes:
   identity_data:
-  object_data:
+  rustfs_data:

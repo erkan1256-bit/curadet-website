@@ -15,6 +15,7 @@ jobs:
       - run: python scripts/site_integrity.py
       - run: python scripts/package_integrated.py /tmp/CURADET-INTEGRATED.zip
       - name: Install exact archived staging candidate
+        id: staging
         run: |
           unzip -q /tmp/CURADET-INTEGRATED.zip -d /tmp/curadet-install
           cd /tmp/curadet-install/CURADET/deploy/staging
@@ -36,21 +37,51 @@ jobs:
           cd /tmp/curadet-install/CURADET/deploy/staging
           DB_PASSWORD=unused docker compose logs --tail=50 || true
           DB_PASSWORD=unused docker compose down -v || true
-      - name: Verify optional identity and object storage containers
+      - name: Verify optional identity container
+        id: identity
         run: |
           cd /tmp/curadet-install/CURADET/deploy/staging
           export DB_PASSWORD="$(openssl rand -hex 24)"
           export KC_ADMIN_USER=ci-admin KC_ADMIN_PASSWORD="$(openssl rand -hex 24)" KC_PUBLIC_URL=http://127.0.0.1:8089
           export S3_ADMIN_USER=ci-storage S3_ADMIN_PASSWORD="$(openssl rand -hex 24)"
-          trap 'docker compose -f compose.yml -f compose.providers.yml down -v' EXIT
+          trap 'docker compose -f compose.yml -f compose.providers.yml logs --tail=50 identity || true; docker compose -f compose.yml -f compose.providers.yml down -v' EXIT
           docker compose -f compose.yml -f compose.providers.yml config --quiet
-          docker compose -f compose.yml -f compose.providers.yml up -d identity objectstore
+          docker compose -f compose.yml -f compose.providers.yml pull identity
+          docker compose -f compose.yml -f compose.providers.yml up -d identity
           for i in $(seq 1 90); do
-            if curl -fsS http://127.0.0.1:8089/realms/master/.well-known/openid-configuration >/dev/null && curl -fsS http://127.0.0.1:9000/minio/health/ready >/dev/null; then break; fi
+            if curl -fsS --max-time 5 http://127.0.0.1:8089/realms/master/.well-known/openid-configuration >/dev/null; then break; fi
             sleep 2
           done
-          curl -fsS http://127.0.0.1:8089/realms/master/.well-known/openid-configuration | python -c 'import json,sys; assert json.load(sys.stdin)["issuer"] == "http://127.0.0.1:8089/realms/master"'
-          curl -fsS http://127.0.0.1:9000/minio/health/ready
+          set -o pipefail
+          curl -fsS --max-time 10 http://127.0.0.1:8089/realms/master/.well-known/openid-configuration | python -c 'import json,sys; assert json.load(sys.stdin)["issuer"] == "http://127.0.0.1:8089/realms/master"'
+      - name: Verify optional S3 object storage container
+        if: ${{ !cancelled() && steps.staging.outcome == 'success' }}
+        run: |
+          cd /tmp/curadet-install/CURADET/deploy/staging
+          export DB_PASSWORD="$(openssl rand -hex 24)"
+          export KC_ADMIN_USER=ci-admin KC_ADMIN_PASSWORD="$(openssl rand -hex 24)" KC_PUBLIC_URL=http://127.0.0.1:8089
+          export S3_ADMIN_USER=ci-storage S3_ADMIN_PASSWORD="$(openssl rand -hex 24)"
+          trap 'docker compose -f compose.yml -f compose.providers.yml logs --tail=50 objectstore || true; docker compose -f compose.yml -f compose.providers.yml down -v' EXIT
+          docker compose -f compose.yml -f compose.providers.yml config --quiet
+          docker compose -f compose.yml -f compose.providers.yml pull objectstore
+          docker compose -f compose.yml -f compose.providers.yml up -d objectstore
+          for i in $(seq 1 90); do
+            if curl -fsS --max-time 5 http://127.0.0.1:9000/health >/dev/null; then break; fi
+            sleep 2
+          done
+          curl -fsS --max-time 10 http://127.0.0.1:9000/health
+          export AWS_ACCESS_KEY_ID="$S3_ADMIN_USER" AWS_SECRET_ACCESS_KEY="$S3_ADMIN_PASSWORD"
+          export AWS_DEFAULT_REGION=us-east-1 AWS_EC2_METADATA_DISABLED=true AWS_PAGER=""
+          export AWS_REQUEST_CHECKSUM_CALCULATION=WHEN_REQUIRED AWS_RESPONSE_CHECKSUM_VALIDATION=WHEN_REQUIRED
+          s3() { aws --endpoint-url http://127.0.0.1:9000 --cli-connect-timeout 5 --cli-read-timeout 15 s3api "$@"; }
+          s3 create-bucket --bucket curadet-ci-private
+          printf 'CURADET staging probe\n' > /tmp/curadet-s3-probe
+          s3 put-object --bucket curadet-ci-private --key probe.txt --body /tmp/curadet-s3-probe
+          s3 get-object --bucket curadet-ci-private --key probe.txt /tmp/curadet-s3-result
+          cmp /tmp/curadet-s3-probe /tmp/curadet-s3-result
+          test "$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' http://127.0.0.1:9000/curadet-ci-private/probe.txt)" = 403
+          s3 delete-object --bucket curadet-ci-private --key probe.txt
+          s3 delete-bucket --bucket curadet-ci-private
       - uses: actions/upload-artifact@v4
         with:
           name: CURADET-INTEGRATED
