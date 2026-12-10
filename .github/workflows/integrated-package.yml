@@ -22,6 +22,22 @@ jobs:
           export DB_PASSWORD="$(openssl rand -hex 24)"
           docker compose config --quiet
           docker compose up -d --build
+          id="$(docker compose ps -aq db)"
+          test -n "$id"
+          image="$(docker inspect --format '{{.Image}}' "$id")"
+          docker tag "$image" curadet-scan:db
+          id="$(docker compose ps -aq migrate)"
+          test -n "$id"
+          image="$(docker inspect --format '{{.Image}}' "$id")"
+          docker tag "$image" curadet-scan:migrate
+          id="$(docker compose ps -aq api)"
+          test -n "$id"
+          image="$(docker inspect --format '{{.Image}}' "$id")"
+          docker tag "$image" curadet-scan:api
+          id="$(docker compose ps -aq web)"
+          test -n "$id"
+          image="$(docker inspect --format '{{.Image}}' "$id")"
+          docker tag "$image" curadet-scan:web
           for i in $(seq 1 60); do
             if curl --fail --silent http://127.0.0.1:8088/ready; then break; fi
             sleep 2
@@ -48,6 +64,10 @@ jobs:
           docker compose -f compose.yml -f compose.providers.yml config --quiet
           docker compose -f compose.yml -f compose.providers.yml pull identity
           docker compose -f compose.yml -f compose.providers.yml up -d identity
+          id="$(docker compose -f compose.yml -f compose.providers.yml ps -aq identity)"
+          test -n "$id"
+          image="$(docker inspect --format '{{.Image}}' "$id")"
+          docker tag "$image" curadet-scan:identity
           for i in $(seq 1 90); do
             if curl -fsS --max-time 5 http://127.0.0.1:8089/realms/master/.well-known/openid-configuration >/dev/null; then break; fi
             sleep 2
@@ -65,6 +85,10 @@ jobs:
           docker compose -f compose.yml -f compose.providers.yml config --quiet
           docker compose -f compose.yml -f compose.providers.yml pull objectstore
           docker compose -f compose.yml -f compose.providers.yml up -d objectstore
+          id="$(docker compose -f compose.yml -f compose.providers.yml ps -aq objectstore)"
+          test -n "$id"
+          image="$(docker inspect --format '{{.Image}}' "$id")"
+          docker tag "$image" curadet-scan:objectstore
           for i in $(seq 1 90); do
             if curl -fsS --max-time 5 http://127.0.0.1:9000/health >/dev/null; then break; fi
             sleep 2
@@ -86,3 +110,42 @@ jobs:
         with:
           name: CURADET-INTEGRATED
           path: /tmp/CURADET-INTEGRATED.zip
+      - name: Scan exact staging container images
+        id: image_scan
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/curadet-security
+          cd /tmp/curadet-security
+          curl -fSL --retry 3 --max-time 180 -o /tmp/trivy.tar.gz https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
+          echo 'c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  /tmp/trivy.tar.gz' | sha256sum -c -
+          tar -xzf /tmp/trivy.tar.gz -C /tmp trivy
+          /tmp/trivy --version
+          /tmp/trivy image --download-db-only
+          status=0
+          for service in db migrate api web identity objectstore; do
+            image="curadet-scan:$service"
+            if ! docker image inspect --format '{{.Id}} {{json .RepoDigests}}' "$image" > "$service-image.txt"; then
+              echo "::error::Missing tested image: $service"
+              status=1
+              continue
+            fi
+            if ! /tmp/trivy image --image-src docker --scanners vuln --timeout 10m --format json --output "$service.json" "$image"; then
+              echo "::error::Scanner failed: $service"
+              status=1
+              continue
+            fi
+            if ! /tmp/trivy convert --format table --severity HIGH,CRITICAL --exit-code 1 "$service.json"; then
+              echo "::error::High or critical findings or report conversion failure: $service"
+              status=1
+            fi
+          done
+          /tmp/trivy --version > scanner-version.txt
+          exit "$status"
+      - name: Upload container security evidence
+        if: ${{ !cancelled() && steps.image_scan.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: CURADET-CONTAINER-SECURITY
+          path: /tmp/curadet-security/
+          if-no-files-found: error
