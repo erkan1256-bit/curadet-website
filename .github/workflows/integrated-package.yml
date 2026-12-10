@@ -21,7 +21,8 @@ jobs:
           cd /tmp/curadet-install/CURADET/deploy/staging
           export DB_PASSWORD="$(openssl rand -hex 24)"
           docker compose config --quiet
-          docker compose up -d --build
+          docker compose build --pull
+          docker compose up -d --no-build
           id="$(docker compose ps -aq db)"
           test -n "$id"
           image="$(docker inspect --format '{{.Image}}' "$id")"
@@ -83,8 +84,8 @@ jobs:
           export S3_ADMIN_USER=ci-storage S3_ADMIN_PASSWORD="$(openssl rand -hex 24)"
           trap 'docker compose -f compose.yml -f compose.providers.yml logs --tail=50 objectstore || true; docker compose -f compose.yml -f compose.providers.yml down -v' EXIT
           docker compose -f compose.yml -f compose.providers.yml config --quiet
-          docker compose -f compose.yml -f compose.providers.yml pull objectstore
-          docker compose -f compose.yml -f compose.providers.yml up -d objectstore
+          docker compose -f compose.yml -f compose.providers.yml build --pull objectstore
+          docker compose -f compose.yml -f compose.providers.yml up -d --no-build objectstore
           id="$(docker compose -f compose.yml -f compose.providers.yml ps -aq objectstore)"
           test -n "$id"
           image="$(docker inspect --format '{{.Image}}' "$id")"

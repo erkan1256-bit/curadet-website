@@ -1,7 +1,9 @@
 name: curadet-staging
 services:
   db:
-    image: postgres:17
+    build:
+      context: .
+      dockerfile: Dockerfile.postgres
     environment:
       POSTGRES_DB: curadet
       POSTGRES_USER: curadet
@@ -37,7 +39,9 @@ services:
       migrate:
         condition: service_completed_successfully
   web:
-    image: caddy:2-alpine
+    build:
+      context: .
+      dockerfile: Dockerfile.caddy
     ports:
       - "127.0.0.1:8088:8080"
     volumes:
